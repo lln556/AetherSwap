@@ -11,56 +11,80 @@ def response(data, status=200):
     return SimpleNamespace(status_code=status, json=lambda: data, text=json.dumps(data))
 
 
-def market_row(aid, lid):
-    return {"listingid": lid, "asset": {"id": aid, "appid": 730, "contextid": "2"}}
+def market_row(aid, lid, name="", price=None, steam_fee=0, publisher_fee=0, currencyid=None, time_created=None):
+    listing = {"listingid": lid, "asset": {"id": aid, "appid": 730, "contextid": "2"}}
+    if price is not None:
+        listing.update(price=str(price), steam_fee=str(steam_fee), publisher_fee=str(publisher_fee))
+    if currencyid is not None:
+        listing["currencyid"] = currencyid
+    if time_created is not None:
+        listing["time_created"] = time_created
+    row = {"listing": listing}
+    if name:
+        row["description"] = {"appid": 730, "market_hash_name": name, "name": name}
+    return row
+
+
+def action_page(items, total=None, e_result=1):
+    return response({
+        "data": {
+            "eResult": e_result,
+            "rgItems": items,
+            "cTotal": len(items) if total is None else total,
+        }
+    })
 
 
 def test_market_snapshot_separates_pending_from_active_and_ignores_metadata(monkeypatch):
     from app import steam_listings
 
-    get = Mock(return_value=response({
-        "success": True,
-        "listings": [market_row("active", "listing-a")],
-        "listings_to_confirm": {"pending": market_row("pending", "listing-b")},
-        "assets": {"730": {"2": {
-            "active": {"market_hash_name": "Owned item"},
-            "personal": {"market_hash_name": "Not listed"},
-        }}},
-        "num_active_listings": 1,
-    }))
+    def get(url, params, headers, *args):
+        assert url == steam_listings.MARKET_ACTIONS_URL
+        assert params["q"] == "QueryMyListings"
+        assert headers["x-valve-request-type"] == "queryAction"
+        _start, _count, opts = json.loads(params["qp"])
+        if opts["category"] == "active":
+            return action_page([market_row("active", "listing-a", name="Owned item", price=100, steam_fee=5, publisher_fee=10, currencyid=2023)])
+        return action_page([market_row("pending", "listing-b")])
+
     monkeypatch.setattr(steam_listings, "_get_with_retry", get)
 
     ok, snapshot, err = steam_listings.fetch_listing_snapshot("steamLoginSecure=token")
 
     assert ok and not err
     assert set(snapshot) == {"active", "pending"}
-    assert snapshot["active"] == {"listing_id": "listing-a", "status": "active", "name": "Owned item"}
+    assert snapshot["active"] == {
+        "listing_id": "listing-a",
+        "status": "active",
+        "name": "Owned item",
+        "seller_minor": 100,
+        "buyer_minor": 115,
+        "currency": "CNY",
+    }
     assert snapshot["pending"]["status"] == "pending_confirmation"
 
 
 def test_market_snapshot_reads_every_page_before_inferencing_missing_items(monkeypatch):
     from app import steam_listings
 
-    get = Mock(side_effect=[response({
-        "success": True, "num_active_listings": 101,
-        "listings": [market_row(str(i), f"listing-{i}") for i in range(100)],
-    }), response({
-        "success": True, "num_active_listings": 101,
-        "listings": [market_row("100", "listing-100")],
-    })])
+    get = Mock(side_effect=[
+        action_page([market_row(str(i), f"listing-{i}") for i in range(50)], total=51),
+        action_page([market_row("50", "listing-50")], total=51),
+        action_page([], total=0),
+    ])
     monkeypatch.setattr(steam_listings, "_get_with_retry", get)
 
     ok, snapshot, _ = steam_listings.fetch_listing_snapshot("steamLoginSecure=token")
 
-    assert ok and len(snapshot) == 101
-    assert get.call_args_list[1].args[1]["start"] == 100
+    assert ok and len(snapshot) == 51
+    assert json.loads(get.call_args_list[1].args[1]["qp"])[0] == 50
 
 
 @pytest.mark.parametrize("body", [
-    {"success": True, "assets": {}},
-    {"success": True, "listings": [market_row("", "listing")]},
-    {"success": True, "num_active_listings": 10, "listings": []},
-    {"success": False, "listings": []},
+    {"data": {"eResult": 1}},
+    {"data": {"eResult": 1, "cTotal": 1, "rgItems": [market_row("", "listing")]}},
+    {"data": {"eResult": 1, "cTotal": 10, "rgItems": []}},
+    {"data": {"eResult": 2, "cTotal": 0, "rgItems": []}},
 ])
 def test_incomplete_market_snapshot_cannot_claim_items_are_absent(monkeypatch, body):
     from app import steam_listings
@@ -73,16 +97,15 @@ def test_incomplete_market_snapshot_cannot_claim_items_are_absent(monkeypatch, b
 def test_empty_market_is_a_valid_snapshot(monkeypatch):
     from app import steam_listings
 
-    monkeypatch.setattr(steam_listings, "_get_with_retry", lambda *args: response({"success": True, "listings": []}))
+    monkeypatch.setattr(steam_listings, "_get_with_retry", lambda *args: action_page([], total=0))
     assert steam_listings.fetch_listing_snapshot("steamLoginSecure=token") == (True, {}, "")
 
 
 def test_repeated_last_page_is_not_mistaken_for_complete_market(monkeypatch):
     from app import steam_listings
 
-    page = {"success": True, "num_active_listings": 200,
-            "listings": [market_row(str(i), f"listing-{i}") for i in range(100)]}
-    monkeypatch.setattr(steam_listings, "_get_with_retry", Mock(side_effect=[response(page), response(page)]))
+    page = action_page([market_row(str(i), f"listing-{i}") for i in range(50)], total=100)
+    monkeypatch.setattr(steam_listings, "_get_with_retry", Mock(side_effect=[page, page]))
     ok, snapshot, _ = steam_listings.fetch_listing_snapshot("steamLoginSecure=token")
     assert not ok and snapshot == {}
 

@@ -1,13 +1,24 @@
 """Read actual seller proceeds and date precision from Steam's paged market history."""
 import calendar
+import json
 import re
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
-from app.steam_listings import _get_with_retry, _cookies_to_dict, _HOVER_PATTERN, MYHISTORY_RENDER_URL
+from app.steam_listings import (
+    _get_with_retry,
+    _cookies_to_dict,
+    _HOVER_PATTERN,
+    MARKET_ACTIONS_URL,
+    MARKET_ACTION_HEADERS,
+    currency_code_from_id,
+)
 from app.trading_ledger import minor
 from app.services.lifecycle import is_shutting_down
 from utils.money import parse_steam_listing_prices, currency_code_from_price_text
+
+_PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
+_LOCAL_TZ = ZoneInfo("Asia/Shanghai")
 
 
 def history_day(label, *, now=None, purchased_at=None):
@@ -67,10 +78,51 @@ def parse_history(data, owned):
     return results, row_ids_seen
 
 
+def parse_action_history(items, owned):
+    results, row_ids_seen = [], []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        listing = item.get("listing") if isinstance(item.get("listing"), dict) else {}
+        asset = listing.get("asset") if isinstance(listing.get("asset"), dict) else {}
+        lid = str(listing.get("listingid") or "").strip()
+        event_type = item.get("event_type")
+        time_event = item.get("time_event")
+        rid = f"{lid}:{event_type}:{time_event}"
+        row_ids_seen.append(rid)
+        if event_type != 3:
+            continue
+        if str(asset.get("appid", "730")) != "730" or str(asset.get("contextid", "2")) != "2":
+            continue
+        aid = str(asset.get("id") or "").strip()
+        if aid not in owned:
+            continue
+        purchase = item.get("purchase") if isinstance(item.get("purchase"), dict) else {}
+        try:
+            proceeds_minor = int(purchase.get("received_amount") or 0)
+        except (TypeError, ValueError):
+            continue
+        if proceeds_minor <= 0:
+            continue
+        currency = currency_code_from_id(purchase.get("received_currencyid", 2023))
+        sold_at = float(time_event) / 1000.0 if isinstance(time_event, (int, float)) and time_event > 0 else None
+        sold_day = datetime.fromtimestamp(sold_at, _PACIFIC_TZ).date().isoformat() if sold_at else None
+        date_label = datetime.fromtimestamp(sold_at, _LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S") if sold_at else ""
+        results.append({
+            "external_id": lid or rid,
+            "assetid": aid,
+            "proceeds_minor": proceeds_minor,
+            "currency": currency,
+            "date_label": date_label,
+            "sold_day": sold_day,
+            "sold_at": sold_at,
+        })
+    return results, row_ids_seen
+
+
 def fetch_sale_history(cookies, owned):
     if not owned:
         return True, [], ""
-    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json", "Accept-Language": "en-US,en;q=0.9", "X-Requested-With": "XMLHttpRequest"}
     found, seen, start = [], set(), 0
     total = None
     try:
@@ -79,14 +131,15 @@ def fetch_sale_history(cookies, owned):
         while total is None or start < total:
             if is_shutting_down():
                 return False, [], "成交历史读取已停止，等待下次完整核实"
-            r = _get_with_retry(MYHISTORY_RENDER_URL, {"query": "", "start": start, "count": 100, "appid": 730, "contextid": 2},
-                                headers, _cookies_to_dict(cookies), None)
+            params = {"q": "QueryMyHistory", "qp": json.dumps([start, 100], separators=(",", ":"))}
+            r = _get_with_retry(MARKET_ACTIONS_URL, params, MARKET_ACTION_HEADERS, _cookies_to_dict(cookies), None)
             if r.status_code != 200:
                 return False, [], f"成交历史 HTTP {r.status_code}"
-            data = r.json()
-            if not data.get("success") or "results_html" not in data:
+            body = r.json()
+            data = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(data, dict) or data.get("eResult") != 1 or not isinstance(data.get("rgItems"), list):
                 return False, [], "成交历史响应不完整"
-            raw_total = data.get("total_count")
+            raw_total = data.get("cTotal")
             if isinstance(raw_total, str) and re.fullmatch(r"[0-9]+", raw_total):
                 raw_total = int(raw_total)
             if type(raw_total) is not int or raw_total < 0:
@@ -95,7 +148,7 @@ def fetch_sale_history(cookies, owned):
                 total = raw_total
             elif raw_total != total:
                 return False, [], "成交历史总数发生变化，稍后重新核实"
-            records, ids = parse_history(data, owned)
+            records, ids = parse_action_history(data["rgItems"], owned)
             if len(ids) != len(set(ids)) or any(i in seen for i in ids):
                 return False, [], "成交历史分页重复，稍后重试"
             if start + len(ids) > total:

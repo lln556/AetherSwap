@@ -232,7 +232,6 @@ def record_settlements(records, account_id):
             settlement.amount_source = "steam_history"
             settlement.date_label = rec.get("date_label", "")
             settlement.sold_day = rec.get("sold_day")
-            settlement.time_precision = "day" if settlement.sold_day else "unknown"
             settlement.detected_at = existing.detected_at if existing else now
             p.account_id = account_id
             p.listing = False
@@ -240,17 +239,25 @@ def record_settlements(records, account_id):
             # Compatibility values are not used as authoritative amounts in the new UI.
             if rec["currency"] == "CNY":
                 p.sale_price = round(rec["proceeds_minor"] / 100 * 1.15, 2)
-            p.sold_at = p.sold_at or now
-            # A sorted re-read can return old rows whose listing we still hold
-            # as open.  Read the bounds before closing anything so the local
-            # day is derived from what we observed, not from this detection.
-            latest = s.exec(select(MarketListing).where(MarketListing.purchase_id == p.id)
-                            .order_by(MarketListing.submitted_at.desc())).first()
-            settlement.sold_day_local = unique_local_day(
-                settlement.sold_day,
-                submitted_at=latest.submitted_at if latest else p.at,
-                detected_at=settlement.detected_at,
-            )
+            sold_at = rec.get("sold_at")
+            if isinstance(sold_at, (int, float)) and sold_at > 0:
+                settlement.sold_at = float(sold_at)
+                settlement.time_precision = "exact"
+                settlement.sold_day_local = datetime.fromtimestamp(float(sold_at), TZ).date().isoformat()
+                p.sold_at = p.sold_at or float(sold_at)
+            else:
+                settlement.time_precision = "day" if settlement.sold_day else "unknown"
+                p.sold_at = p.sold_at or now
+                # A sorted re-read can return old rows whose listing we still hold
+                # as open.  Read the bounds before closing anything so the local
+                # day is derived from what we observed, not from this detection.
+                latest = s.exec(select(MarketListing).where(MarketListing.purchase_id == p.id)
+                                .order_by(MarketListing.submitted_at.desc())).first()
+                settlement.sold_day_local = unique_local_day(
+                    settlement.sold_day,
+                    submitted_at=latest.submitted_at if latest else p.at,
+                    detected_at=settlement.detected_at,
+                )
             s.add(p)
             s.add(settlement)
             for listing in s.exec(select(MarketListing).where(MarketListing.purchase_id == p.id)).all():

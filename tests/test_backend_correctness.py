@@ -53,16 +53,27 @@ def test_fetch_my_history_sold_handles_dual_amount_and_broken_rate_file(monkeypa
         def exists(self):
             return True
 
-    def run(price_html):
-        response = SimpleNamespace(status_code=200, text="{}",
-                                   json=lambda: _history_page(price_html))
+    def run(received_minor):
+        body = {
+            "data": {
+                "eResult": 1,
+                "cTotal": 1,
+                "rgItems": [{
+                    "listing": {"listingid": "1", "asset": {"appid": 730, "contextid": "2", "id": "1001"}},
+                    "purchase": {"received_amount": str(received_minor), "received_currencyid": "2023"},
+                    "event_type": 3,
+                    "time_event": 1795050262960,
+                }],
+            }
+        }
+        response = SimpleNamespace(status_code=200, text="{}", json=lambda: body)
         monkeypatch.setattr(steam_listings, "_get_with_retry", lambda *_a, **_k: response)
         monkeypatch.setattr("pathlib.Path", BrokenPath)
         return steam_listings.fetch_my_history_sold("steamLoginSecure=token")
 
-    ok, sold, error = run("¥ 1.15 (¥ 1.00)")
-    assert ok and not error and sold == {"1001": 1.15}
-    ok, sold, error = run("¥ 8.21")
+    ok, sold, error = run(100)
+    assert ok and not error and sold == {"1001": 1.17}
+    ok, sold, error = run(821)
     assert ok and not error and sold == {"1001": 9.44}
 
 

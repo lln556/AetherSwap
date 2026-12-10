@@ -5,10 +5,10 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from utils import http_client as http
 from config import get_steam
 from steam.session import create_market_session
-from app.steam_listings import fetch_listing_snapshot
+from app.steam_listings import fetch_listing_snapshot, MARKET_ACTIONS_URL, MARKET_ACTION_HEADERS
 from app.steam_transport import MarketRequestError, post_market
 from utils.delay import jittered_sleep
-MYLISTINGS_API_URL = "https://steamcommunity.com/market/mylistings/"
+MYLISTINGS_API_URL = MARKET_ACTIONS_URL
 REMOVE_LISTING_URL = "https://steamcommunity.com/market/removelisting/"
 MARKET_URL = "https://steamcommunity.com/market/"
 REMOVELISTING_PATTERN = re.compile(
@@ -27,62 +27,60 @@ def _cookies_to_dict(cookies) -> dict:
             out[k.strip()] = v.strip()
     return out
 def _get_mylistings_api(session) -> Optional[Dict[str, Dict[str, Any]]]:
-    params = {"norender": "1", "start": "0", "count": "100"}
-    try:
-        r = session.get(MYLISTINGS_API_URL, params=params, timeout=TIMEOUT)
-    except Exception:
-        return None
-    if r.status_code != 200:
-        return None
-    try:
-        data = r.json()
-    except (json.JSONDecodeError, TypeError):
-        return None
-    if not data.get("success"):
-        return None
     asset_info: Dict[str, Dict[str, Any]] = {}
-    def extract_items(container):
-        if container is None:
-            return []
-        if isinstance(container, dict):
-            return list(container.values())
-        if isinstance(container, list):
-            return container
-        return []
-    outer_assets = data.get("assets") or {}
-    all_listings = extract_items(data.get("listings"))
-    all_listings.extend(extract_items(data.get("listings_to_confirm")))
-    for item in all_listings:
-        if not isinstance(item, dict):
-            continue
-        listing_id = str(item.get("listingid", "")).strip()
-        asset = item.get("asset") or {}
-        if not isinstance(asset, dict):
-            continue
-        asset_id = str(asset.get("id", "")).strip()
-        appid = str(asset.get("appid", "730"))
-        contextid = str(asset.get("contextid", "2"))
-        class_id = str(asset.get("classid", "")).strip()
-        instance_id = str(asset.get("instanceid", "")).strip() or "0"
-        if not listing_id or not asset_id:
-            continue
-        if not class_id or not instance_id:
-            ref = (outer_assets.get(appid) or {}).get(contextid) or {}
-            if isinstance(ref, dict):
-                ref_asset = ref.get(asset_id) or (ref.get(int(asset_id)) if asset_id.isdigit() else None)
-            else:
-                ref_asset = None
-            if isinstance(ref_asset, dict):
-                class_id = str(ref_asset.get("classid", class_id)).strip()
-                instance_id = str(ref_asset.get("instanceid", instance_id)).strip() or "0"
-        if class_id and instance_id:
-            asset_info[asset_id] = {
-                "listingid": listing_id,
-                "classid": class_id,
-                "instanceid": instance_id,
-                "appid": appid,
-                "contextid": contextid,
+    headers = dict(MARKET_ACTION_HEADERS)
+    for category in ("active", "pendingconfirmation"):
+        start = 0
+        total = None
+        for _ in range(20):
+            params = {
+                "q": "QueryMyListings",
+                "qp": json.dumps([start, 50, {"category": category, "bGetAllData": True}], separators=(",", ":")),
             }
+            try:
+                r = session.get(MYLISTINGS_API_URL, params=params, headers=headers, timeout=TIMEOUT)
+            except Exception:
+                return None
+            if r.status_code != 200:
+                return None
+            try:
+                body = r.json()
+            except (json.JSONDecodeError, TypeError):
+                return None
+            data = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(data, dict) or data.get("eResult") != 1:
+                return None
+            rows = data.get("rgItems") or []
+            if not isinstance(rows, list):
+                return None
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                listing = item.get("listing")
+                if not isinstance(listing, dict):
+                    continue
+                listing_id = str(listing.get("listingid", "")).strip()
+                asset = listing.get("asset") or {}
+                if not isinstance(asset, dict):
+                    continue
+                asset_id = str(asset.get("id", "")).strip()
+                appid = str(asset.get("appid", "730"))
+                contextid = str(asset.get("contextid", "2"))
+                class_id = str(asset.get("classid", "")).strip()
+                instance_id = str(asset.get("instanceid", "")).strip() or "0"
+                if listing_id and asset_id and class_id:
+                    asset_info[asset_id] = {
+                        "listingid": listing_id,
+                        "classid": class_id,
+                        "instanceid": instance_id,
+                        "appid": appid,
+                        "contextid": contextid,
+                    }
+            if total is None:
+                total = int(data.get("cTotal") or 0)
+            start += len(rows)
+            if start >= total or not rows:
+                break
     return asset_info
 def _extract_js_var(html: str, var_name: str) -> str:
     prefix = f"var {var_name} = "

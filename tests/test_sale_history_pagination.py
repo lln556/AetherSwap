@@ -1,4 +1,5 @@
 """Offline regressions for the market-history pagination boundary."""
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -10,17 +11,22 @@ def history_page(start, count, total):
     """Put the owned sale on the final page; earlier rows are unrelated history."""
     ids = range(start, min(start + count, total))
     return {
-        "success": True,
-        "total_count": total,
-        "results_html": "".join(
-            f'<div class="market_listing_row" id="history_row_{i}_1">'
-            '<div class="market_listing_listed_date_combined">Sold: 2026-10-18</div>'
-            '<span class="market_listing_price">¥ 8.21</span></div>' for i in ids
-        ),
-        "hovers": "".join(
-            f"CreateItemHoverFromContainer( g_rgAssets, 'history_row_{i}_1_name', 730, '2', '{i}');"
-            for i in ids
-        ),
+        "data": {
+            "eResult": 1,
+            "cTotal": total,
+            "rgItems": [
+                {
+                    "listing": {
+                        "listingid": f"listing_{i}",
+                        "asset": {"appid": 730, "contextid": "2", "id": str(i)},
+                    },
+                    "purchase": {"received_amount": "821", "received_currencyid": "2023"},
+                    "event_type": 3,
+                    "time_event": 1792310400000 + i * 1000,
+                }
+                for i in ids
+            ],
+        }
     }
 
 
@@ -28,12 +34,12 @@ def install_history(monkeypatch, total, transform=None, page_size=100):
     calls = []
 
     def get_page(url, params, *args):
-        start, count = params["start"], params["count"]
+        start, count = json.loads(params["qp"])
         calls.append(start)
-        data = history_page(start, min(count, page_size), total)
+        body = history_page(start, min(count, page_size), total)
         if transform:
-            data = transform(start, data)
-        return SimpleNamespace(status_code=200, json=lambda: data)
+            body = transform(start, body)
+        return SimpleNamespace(status_code=200, json=lambda: body)
 
     monkeypatch.setattr(history, "_get_with_retry", get_page)
     return calls
@@ -45,7 +51,7 @@ def test_history_reaches_owned_sale_beyond_forty_pages(monkeypatch, total, page_
     ok, records, error = history.fetch_sale_history("test-cookie", {str(total - 1): 1})
     assert ok, error
     assert len(records) == 1
-    assert records[0]["external_id"] == f"history_row_{total - 1}_1"
+    assert records[0]["external_id"] == f"listing_{total - 1}"
     assert records[0]["proceeds_minor"] == 821
     assert calls == list(range(0, total, page_size))
 
@@ -61,19 +67,21 @@ def test_offsets_include_unowned_rows(monkeypatch, owned):
 
 @pytest.mark.parametrize("fault", ["repeat", "empty", "duplicate", "grow", "shrink", "overrun"])
 def test_inconsistent_pages_discard_partial_evidence(monkeypatch, fault):
-    def corrupt(start, data):
+    def corrupt(start, body):
         if start == 100:
             if fault == "repeat":
                 return history_page(0, 100, 201)
             if fault == "empty":
-                data["results_html"] = ""
+                body["data"]["rgItems"] = []
             if fault == "duplicate":
-                data["results_html"] += data["results_html"]
+                body["data"]["rgItems"] = body["data"]["rgItems"] + body["data"]["rgItems"]
             if fault in ("grow", "shrink"):
-                data["total_count"] = 301 if fault == "grow" else 100
+                body["data"]["cTotal"] = 301 if fault == "grow" else 100
             if fault == "overrun":
-                return history_page(100, 102, 202) | {"total_count": 201}
-        return data
+                extra = history_page(100, 102, 202)
+                extra["data"]["cTotal"] = 201
+                return extra
+        return body
 
     calls = install_history(monkeypatch, 201, corrupt)
     ok, records, error = history.fetch_sale_history("test-cookie", {"0": 1})
@@ -85,7 +93,11 @@ def test_inconsistent_pages_discard_partial_evidence(monkeypatch, fault):
 
 @pytest.mark.parametrize("total", [None, -1, True, 1.5, "invalid"])
 def test_invalid_total_cannot_certify_complete_history(monkeypatch, total):
-    calls = install_history(monkeypatch, 1, lambda start, data: data | {"total_count": total})
+    def bad_total(start, body):
+        body["data"]["cTotal"] = total
+        return body
+
+    calls = install_history(monkeypatch, 1, bad_total)
     ok, records, error = history.fetch_sale_history("test-cookie", {"0": 1})
     assert not ok and not records and error
     assert calls == [0]
@@ -151,21 +163,21 @@ def test_incomplete_history_blocks_settlement_and_repricing(monkeypatch, market_
     calls = []
 
     def get_page(url, params, *args):
-        start = params["start"]
+        start, _count = json.loads(params["qp"])
         calls.append(start)
-        data = history_page(start, 100, 201)
+        body = history_page(start, 100, 201)
         if start:
             if failure == "http":
                 return SimpleNamespace(status_code=429)
             if failure == "exception":
                 raise TimeoutError("offline simulated timeout")
             if failure == "duplicate":
-                data = history_page(0, 100, 201)
+                body = history_page(0, 100, 201)
             if failure == "missing":
-                data["results_html"] = ""
+                body["data"]["rgItems"] = []
             if failure == "changed":
-                data["total_count"] = 100
-        return SimpleNamespace(status_code=200, json=lambda: data)
+                body["data"]["cTotal"] = 100
+        return SimpleNamespace(status_code=200, json=lambda: body)
 
     monkeypatch.setattr(history, "_get_with_retry", get_page)
     result = run_trading_cycle()
@@ -179,9 +191,9 @@ def test_incomplete_history_blocks_settlement_and_repricing(monkeypatch, market_
 
 
 def test_missing_total_does_not_assume_first_page_is_complete(monkeypatch):
-    def omit_total(start, data):
-        data.pop("total_count")
-        return data
+    def omit_total(start, body):
+        body["data"].pop("cTotal")
+        return body
 
     calls = install_history(monkeypatch, 201, omit_total)
     ok, records, error = history.fetch_sale_history("test-cookie", {"0": 1})
@@ -190,7 +202,11 @@ def test_missing_total_does_not_assume_first_page_is_complete(monkeypatch):
 
 
 def test_numeric_string_total_and_short_pages_are_supported(monkeypatch):
-    calls = install_history(monkeypatch, 3, lambda start, data: data | {"total_count": "3"}, page_size=1)
+    def str_total(start, body):
+        body["data"]["cTotal"] = "3"
+        return body
+
+    calls = install_history(monkeypatch, 3, str_total, page_size=1)
     ok, records, error = history.fetch_sale_history("test-cookie", {"2": 1})
     assert ok, error
     assert len(records) == 1 and calls == [0, 1, 2]

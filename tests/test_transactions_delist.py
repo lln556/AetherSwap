@@ -198,19 +198,24 @@ def test_delist_rejects_obvious_failure_after_http_200(
                     {
                         "status_code": 200,
                         "json": lambda self: {
-                            "success": True,
-                            "listings": [
-                                {
-                                    "listingid": "listing-1",
-                                    "asset": {
-                                        "id": "asset-old",
-                                        "appid": "730",
-                                        "contextid": "2",
-                                        "classid": "class-1",
-                                        "instanceid": "0",
-                                    },
-                                }
-                            ],
+                            "data": {
+                                "eResult": 1,
+                                "cTotal": 1,
+                                "rgItems": [
+                                    {
+                                        "listing": {
+                                            "listingid": "listing-1",
+                                            "asset": {
+                                                "id": "asset-old",
+                                                "appid": "730",
+                                                "contextid": "2",
+                                                "classid": "class-1",
+                                                "instanceid": "0",
+                                            },
+                                        }
+                                    }
+                                ],
+                            }
                         },
                     },
                 )()
