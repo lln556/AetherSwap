@@ -130,7 +130,8 @@ class FakeSession:
         return self.handler(url, kwargs)
 
 
-def invoke(handler, old_asset_ids=("101",), *, account=ACCOUNT, now=NOW):
+def invoke(handler, old_asset_ids=("101",), *, account=ACCOUNT, now=NOW,
+           cookies="sessionid=secret-cookie; steamLoginSecure=secret"):
     calls = []
     session = FakeSession(handler, calls)
     factory_calls = []
@@ -141,7 +142,7 @@ def invoke(handler, old_asset_ids=("101",), *, account=ACCOUNT, now=NOW):
         return session
 
     result = evidence.read_receipt_evidence(
-        {"cookies": "sessionid=secret-cookie; steamLoginSecure=secret", "steam_id": account},
+        {"cookies": cookies, "steam_id": account},
         list(old_asset_ids),
         session_factory=factory,
         now=now,
@@ -296,6 +297,42 @@ def test_community_identity_mismatch_stops_before_history_request(kind):
 
     assert_safe_error(result)
     assert [call[0] for call in calls] == [COMMUNITY_HISTORY_URL]
+
+
+@pytest.mark.parametrize("separator", ["%7C%7C", "||"])
+def test_history_without_loyalty_store_verifies_protected_receipt(separator):
+    token = make_token()
+    cookies = f"sessionid=secret-cookie; steamLoginSecure={ACCOUNT}{separator}{token}"
+
+    def handler(url, kwargs):
+        if url == COMMUNITY_HISTORY_URL:
+            return FakeResponse(text=f'<script>var g_steamID = "{ACCOUNT}";</script>')
+        assert url == TRADE_HISTORY_URL
+        assert kwargs["params"]["access_token"] == token
+        protected = trade(300, time_settlement=NOW + 1, received=[asset("101")])
+        return FakeResponse(payload=history_response([protected]))
+
+    result, calls, _, _ = invoke(handler, cookies=cookies)
+    assert result == {"mappings": [], "pending_protection": ["101"], "error": ""}
+    assert [url for url, _ in calls] == [COMMUNITY_HISTORY_URL, TRADE_HISTORY_URL]
+
+
+@pytest.mark.parametrize("page, cookie", [
+    (f'var g_steamID = "{OTHER_ACCOUNT}"', f"{ACCOUNT}||{make_token()}"),
+    (f'var g_steamID = "{ACCOUNT}"', f"{OTHER_ACCOUNT}||{make_token()}"),
+    (f'var g_steamID = "{ACCOUNT}"', f"{ACCOUNT}||{make_token(OTHER_ACCOUNT)}"),
+    (f'var g_steamID = "{ACCOUNT}"', f"{ACCOUNT}||secret"),
+    (f'var g_steamID = "{ACCOUNT}"', f"bad; steamLoginSecure={ACCOUNT}||{make_token()}"),
+    (community_html(token=make_token(OTHER_ACCOUNT)), f"{ACCOUNT}||{make_token()}"),
+    (community_html(token="malformed"), f"{ACCOUNT}||{make_token()}"),
+    (f'var g_steamID = "{ACCOUNT}"<div data-loyaltystore=""></div>', f"{ACCOUNT}||{make_token()}"),
+])
+def test_invalid_identity_never_falls_back_to_history(page, cookie):
+    result, calls, _, _ = invoke(
+        lambda *_: FakeResponse(text=page), cookies=f"steamLoginSecure={cookie}"
+    )
+    assert_safe_error(result)
+    assert [url for url, _ in calls] == [COMMUNITY_HISTORY_URL]
 
 
 def test_future_settlement_is_protected_without_requesting_api_key_or_status():
