@@ -1,6 +1,7 @@
 import httpx
 import json
 import math
+import re
 import time
 import logging
 import copy
@@ -92,9 +93,9 @@ def _history_item_is_awaiting_payment(item: dict) -> bool:
     return state == "PAYING" and expires > -1
 
 def _is_verification_required(data: dict) -> bool:
-    text = str(data.get("error") or data.get("msg") or data.get("message") or "").lower()
-    code = str(data.get("code", "")).lower()
-    haystack = f"{code} {text}"
+    haystack = " ".join(
+        str(data.get(key) or "") for key in ("code", "error", "msg", "message")
+    ).lower()
     markers = (
         "页面已过期",
         "刷新当前页面",
@@ -159,7 +160,7 @@ def _response_navigation(response) -> tuple[list[str], bool]:
 
 def _navigation_kind(response) -> tuple[str, bool]:
     urls, redirected = _response_navigation(response)
-    haystack = " ".join(urls).lower()
+    haystack = " ".join(re.sub(r"[?&]search=[^&#]*", "", url) for url in urls).lower()
     if any(marker in haystack for marker in ("/login", "/account/login", "passport")):
         return "login", redirected
     if any(marker in haystack for marker in ("/verify", "captcha", "challenge", "risk")):
@@ -508,8 +509,9 @@ class BuffBuyer:
                         status_code=status_code,
                     )
                 raise BuffAuthExpired()
-            if _is_verification_required(data) or _is_verification_required(
-                {"message": response_text}
+            if _is_verification_required(data) or (
+                data.get("code") != "OK"
+                and _is_verification_required({"message": response_text})
             ):
                 msg = (
                     data.get("error")
