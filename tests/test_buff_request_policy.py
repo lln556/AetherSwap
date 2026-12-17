@@ -387,6 +387,58 @@ def test_risk_http_status_opens_persistent_circuit_until_explicit_reset(
     assert len(session.calls) == 2
 
 
+@pytest.mark.parametrize("name", ["Antwerp 2022 Challengers Autograph Capsule", "Risk"])
+def test_sell_order_item_names_do_not_trigger_verification(name):
+    response = FakeResponse(
+        {
+            "code": "OK",
+            "data": {
+                "goods_infos": {"894116": {"market_hash_name": name}},
+                "items": [{"price": "1.08"}],
+            },
+        }
+    )
+    buyer = BuffBuyer(
+        "session=s", session=FakeSession(response), request_policy=no_wait_policy()
+    )
+
+    assert buyer.get_sell_orders(894116) == [{"price": "1.08"}]
+    buyer.request_policy.raise_if_blocked(buyer.account_key)
+
+
+def test_goods_search_term_does_not_trigger_verification():
+    response = FakeResponse(
+        {"code": "OK", "data": {"items": [{"goods_info": {"steam_price_cny": "1.68"}}]}},
+        url="https://buff.163.com/api/market/goods?game=csgo&search=Antwerp+2022+Challengers",
+    )
+    buyer = BuffBuyer(
+        "session=s", session=FakeSession(response), request_policy=no_wait_policy()
+    )
+
+    assert buyer.get_goods_steam_price_cny("Antwerp 2022 Challengers") == 1.68
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeResponse({"code": "OK", "msg": "请完成人机验证"}),
+        FakeResponse({"code": "OK", "msg": "OK", "message": "安全验证"}),
+        FakeResponse({"code": "FAIL", "data": {"captcha_url": "/verify"}}),
+        FakeResponse(None, raw_text="captcha required"),
+        FakeResponse({"code": "OK"}, url=f"{API_SELL_ORDER}?search=item&captcha=1"),
+    ],
+)
+def test_sell_order_verification_blocks_subsequent_reads(response):
+    session = FakeSession(response)
+    buyer = BuffBuyer("session=s", session=session, request_policy=no_wait_policy())
+
+    with pytest.raises(BuffVerificationRequired):
+        buyer.get_sell_orders(894116)
+    with pytest.raises(BuffVerificationRequired):
+        buyer.get_sell_orders(894116)
+    assert len(session.calls) == 1
+
+
 def test_get_sell_orders_non_ok_does_not_retry():
     session = FakeSession(FakeResponse({"code": "FAIL", "msg": "bad argument"}))
     buyer = BuffBuyer(
