@@ -10,8 +10,9 @@ import json
 import re
 import time
 from html.parser import HTMLParser
+from urllib.parse import unquote
 
-from steam.session import create_market_session
+from steam.session import create_market_session, parse_cookies
 
 
 REQUEST_TIMEOUT = 15
@@ -54,15 +55,16 @@ class _Failure(Exception):
 class _LoyaltyStore(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
+        self.found = False
         self.value = None
 
     def handle_starttag(self, _tag, attrs):
-        if self.value is None:
-            self.value = next(
-                (value for name, value in attrs
-                 if name.lower() == "data-loyaltystore" and value),
-                None,
-            )
+        for name, value in attrs:
+            if name.lower() == "data-loyaltystore":
+                if not self.found:
+                    self.found = True
+                    self.value = value
+                return
 
 
 def _result(*, mappings=None, pending_protection=None, error=""):
@@ -143,6 +145,12 @@ def _community_identity(page):
     parser = _LoyaltyStore()
     try:
         parser.feed(page)
+        parser.close()
+    except Exception:
+        _fail(_INVALID)
+    if not parser.found:
+        return account, None
+    try:
         store = json.loads(parser.value) if parser.value else None
     except Exception:
         _fail(_INVALID)
@@ -152,9 +160,34 @@ def _community_identity(page):
     return account, token
 
 
+def _session_token(cookies, account):
+    entries = [
+        part.strip()
+        for part in cookies.split(";")
+        if part.strip()
+        and part.strip().partition("=")[0].strip().lower() == "steamloginsecure"
+    ]
+    if len(entries) != 1 or "=" not in entries[0]:
+        _fail(_IDENTITY)
+    raw = parse_cookies(cookies).get("steamLoginSecure")
+    if not raw:
+        _fail(_IDENTITY)
+    parts = unquote(raw).split("||")
+    if len(parts) != 2:
+        _fail(_IDENTITY)
+    prefix, token = parts
+    if prefix != account or not token:
+        _fail(_IDENTITY)
+    return token
+
+
 def _jwt_subject(token):
+    parts = token.split(".")
+    if len(parts) != 3 or not all(parts) or any(ch.isspace() for ch in token):
+        _fail(_IDENTITY)
     try:
-        payload = token.split(".")[1]
+        token.encode("ascii")
+        payload = parts[1]
         payload += "=" * (-len(payload) % 4)
         claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
     except Exception:
@@ -421,7 +454,11 @@ def _read(credentials, old_asset_ids, session_factory, now):
         page_account, token = _community_identity(_get(
             session, _COMMUNITY, json_response=False
         ).text)
-        if page_account != account or _jwt_subject(token) != account:
+        if page_account != account:
+            _fail(_IDENTITY)
+        if token is None:
+            token = _session_token(cookies, account)
+        if _jwt_subject(token) != account:
             _fail(_IDENTITY)
         candidates, pending = _history_candidates(session, token, targets, current)
         if not candidates:
